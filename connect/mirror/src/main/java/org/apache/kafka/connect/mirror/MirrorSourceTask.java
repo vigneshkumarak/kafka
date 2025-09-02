@@ -63,6 +63,7 @@ public class MirrorSourceTask extends SourceTask {
     private Map<TopicPartition, PartitionState> partitionStates;
     private ReplicationPolicy replicationPolicy;
     private MirrorSourceMetrics metrics;
+    private MirrorSourceTaskConfig config; // KIP-971: Store config for lifecycle management
     private boolean stopping = false;
     private final Map<TopicPartition, OffsetSync> delayedOffsetSyncs = new LinkedHashMap<>();
     private final Map<TopicPartition, OffsetSync> pendingOffsetSyncs = new LinkedHashMap<>();
@@ -90,18 +91,35 @@ public class MirrorSourceTask extends SourceTask {
 
     @Override
     public void start(Map<String, String> props) {
-        MirrorSourceTaskConfig config = new MirrorSourceTaskConfig(props);
+        this.config = new MirrorSourceTaskConfig(props);
         pendingOffsetSyncs.clear();
         outstandingOffsetSyncs = new Semaphore(MAX_OUTSTANDING_OFFSET_SYNCS);
         consumerAccess = new Semaphore(1);  // let one thread at a time access the consumer
         sourceClusterAlias = config.sourceClusterAlias();
-        metrics = config.metrics();
         pollTimeout = config.consumerPollTimeout();
         maxOffsetLag = config.maxOffsetLag();
         replicationPolicy = config.replicationPolicy();
         partitionStates = new HashMap<>();
         offsetSyncsTopic = config.offsetSyncsTopic();
         consumer = MirrorUtils.newConsumer(config.sourceConsumerConfig("replication-consumer"));
+        
+        // KIP-971: Initialize metrics conditionally based on configuration
+        if (config.isLagReportingEnabled()) {
+            log.info("KIP-971: Lag reporting is enabled via configuration for task replicating from {} to {}", 
+                     sourceClusterAlias, config.targetClusterAlias());
+            metrics = config.metricsWithLagReporting(consumer);
+        } else {
+            log.debug("KIP-971: Lag reporting is disabled via configuration, using standard metrics");
+            metrics = config.metrics();
+        }
+        
+        // KIP-971: Log final lag reporting status
+        if (metrics.isLagReportingEnabled()) {
+            log.info("KIP-971: Enhanced lag reporting active for task replicating from {} to {}", 
+                     sourceClusterAlias, config.targetClusterAlias());
+        } else {
+            log.debug("KIP-971: Standard metrics active (no lag reporting) for this task");
+        }
         offsetProducer = MirrorUtils.newProducer(config.offsetSyncsTopicProducerConfig());
         Set<TopicPartition> taskTopicPartitions = config.taskTopicPartitions();
         initializeConsumer(taskTopicPartitions);
@@ -132,6 +150,15 @@ public class MirrorSourceTask extends SourceTask {
         }
         Utils.closeQuietly(consumer, "source consumer");
         Utils.closeQuietly(offsetProducer, "offset producer");
+        
+        // KIP-971: Clean up dedicated lag reporting consumer if enabled
+        if (metrics.isLagReportingEnabled()) {
+            log.info("KIP-971: Stopping task with enhanced lag reporting enabled");
+            config.closeLagReportingConsumer();
+        } else {
+            log.debug("KIP-971: Stopping task with standard metrics (no lag reporting)");
+        }
+        
         Utils.closeQuietly(metrics, "metrics");
         log.info("Stopping {} took {} ms.", Thread.currentThread().getName(), System.currentTimeMillis() - start);
     }
@@ -159,6 +186,14 @@ public class MirrorSourceTask extends SourceTask {
                 metrics.recordAge(topicPartition, System.currentTimeMillis() - record.timestamp());
                 metrics.recordBytes(topicPartition, byteSize(record.value()));
             }
+            
+            // KIP-971: Report replication offset lag if enabled
+            if (metrics.isLagReportingEnabled() && !records.isEmpty()) {
+                log.trace("KIP-971: Reporting lag for {} records across {} partitions", 
+                         records.count(), records.partitions().size());
+                metrics.reportReplicationOffsetLag(records);
+            }
+            
             if (sourceRecords.isEmpty()) {
                 // WorkerSourceTasks expects non-zero batch size
                 return null;
@@ -198,6 +233,19 @@ public class MirrorSourceTask extends SourceTask {
         metrics.countRecord(topicPartition);
         metrics.replicationLatency(topicPartition, latency);
         TopicPartition sourceTopicPartition = MirrorUtils.unwrapPartition(record.sourcePartition());
+        
+        // KIP-971: Update replicated offset for lag calculation
+        if (metrics.isLagReportingEnabled()) {
+            Long sourceOffset = MirrorUtils.unwrapOffset(record.sourceOffset());
+            if (sourceOffset != null) {
+                log.trace("KIP-971: Updating replicated offset for {}: {}", 
+                         sourceTopicPartition, sourceOffset);
+                metrics.updateReplicatedOffset(sourceTopicPartition, sourceOffset);
+            } else {
+                log.warn("KIP-971: Unable to extract source offset from record for partition {}", 
+                        sourceTopicPartition);
+            }
+        }
         long upstreamOffset = MirrorUtils.unwrapOffset(record.sourceOffset());
         long downstreamOffset = metadata.offset();
         maybeQueueOffsetSyncs(sourceTopicPartition, upstreamOffset, downstreamOffset);
